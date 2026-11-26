@@ -1,3 +1,9 @@
+## Unreleased (Kaname fork patch on 4.2.2)
+Modified by the Kaname project in https://github.com/sh1ny/flutter_secure_storage. Not an upstream release.
+- `DpapiJsonFileMapStorage.load` treats only a missing file as empty. It no longer deletes a file it cannot read, decrypt or decode, rejects a malformed entry, and fails with a fixed `PlatformException`.
+- `DpapiJsonFileMapStorage.save` writes the ciphertext to a flushed `.staged` sibling and replaces the committed file with one rename, so an interrupted process leaves the old or the new map. It no longer retries in a loop.
+- Adds `DpapiJsonFileMapStorage.forTesting` with a directory and two publication callbacks.
+
 ## 4.2.2
 Fixed `deleteAll` and `containsKey` not acquiring the mutex lock, which could cause data races under concurrent access.
 

@@ -256,6 +256,31 @@ abstract class MapStorage {
 @visibleForTesting
 const String encryptedJsonFileName = 'flutter_secure_storage.dat';
 
+/// The suffix of the sibling file that stages a new map before publication.
+///
+/// The staged file is never read. A save discards a stale one left by an
+/// interrupted process before staging again.
+@visibleForTesting
+const String stagedJsonFileSuffix = '.staged';
+
+// Modified for Kaname (https://github.com/sh1ny/kaname): the load and save
+// paths below differ from upstream 4.2.2. Load treats only a missing file as
+// empty and never deletes or overwrites the committed file. Save stages the
+// ciphertext in a flushed sibling and replaces the committed file with one
+// rename. Errors carry fixed messages so no stored value reaches a log.
+
+/// The fixed error for a committed file that cannot be read or decoded.
+final _unreadable = PlatformException(
+  code: 'UnreadableStorage',
+  message: 'The secure storage file cannot be read.',
+);
+
+/// The fixed error for a map that could not be published.
+final _unsaved = PlatformException(
+  code: 'StorageWriteFailed',
+  message: 'The secure storage file could not be saved.',
+);
+
 /// A `MapStorage` implementation that uses DPAPI (Data Protection API) for
 /// encryption and stores data in a JSON file on disk.
 ///
@@ -263,7 +288,29 @@ const String encryptedJsonFileName = 'flutter_secure_storage.dat';
 @visibleForTesting
 class DpapiJsonFileMapStorage extends MapStorage {
   /// Creates an instance of `DpapiJsonFileMapStorage`.
-  DpapiJsonFileMapStorage();
+  DpapiJsonFileMapStorage()
+      : _directory = null,
+        _beforePublish = null,
+        _afterPublish = null;
+
+  /// Creates a storage in [directory] for tests.
+  ///
+  /// [beforePublish] runs after the staged file is flushed and closed, just
+  /// before it replaces the committed file. [afterPublish] runs just after
+  /// the replacement. Everything else is the code the default constructor
+  /// uses.
+  @visibleForTesting
+  DpapiJsonFileMapStorage.forTesting({
+    required String directory,
+    FutureOr<void> Function()? beforePublish,
+    FutureOr<void> Function()? afterPublish,
+  })  : _directory = directory,
+        _beforePublish = beforePublish,
+        _afterPublish = afterPublish;
+
+  final String? _directory;
+  final FutureOr<void> Function()? _beforePublish;
+  final FutureOr<void> Function()? _afterPublish;
 
   /// Retrieves the canonical path to the encrypted JSON file used for storage.
   ///
@@ -273,11 +320,12 @@ class DpapiJsonFileMapStorage extends MapStorage {
   /// Returns:
   /// - A [FutureOr] resolving to the canonical file path as a string.
   FutureOr<String> _getJsonFilePath() async {
-    final appDataDirectory = await getApplicationSupportDirectory();
+    final directory =
+        _directory ?? (await getApplicationSupportDirectory()).path;
 
     return path.canonicalize(
       path.join(
-        appDataDirectory.path,
+        directory,
         encryptedJsonFileName,
       ),
     );
@@ -286,122 +334,36 @@ class DpapiJsonFileMapStorage extends MapStorage {
   @override
   FutureOr<Map<String, String>> load(Map<String, String> options) async {
     final file = File(await _getJsonFilePath());
-    if (!file.existsSync()) {
-      return {};
-    }
 
-    late final Uint8List encryptedText;
+    final Uint8List encryptedText;
     try {
       encryptedText = await file.readAsBytes();
-    } on FileSystemException catch (e) {
-      // Another process has been deleted a file or parent directory
-      // since previous File.exists() call.
-      // We can ignore it.
-      debugPrint(
-        'Reading file has been deleted by another process. $e',
-      );
+    } on PathNotFoundException {
       return {};
+    } on FileSystemException {
+      throw _unreadable;
     }
 
-    late final String plainText;
+    final Object? decoded;
     try {
-      plainText = using((alloc) {
-        final pEncryptedText = alloc<Uint8>(encryptedText.length);
-        pEncryptedText
-            .asTypedList(encryptedText.length)
-            .setAll(0, encryptedText);
-
-        // Specify size of the struct explicitly.
-        final encryptedTextBlob =
-            alloc.allocate<CRYPT_INTEGER_BLOB>(sizeOf<CRYPT_INTEGER_BLOB>());
-        encryptedTextBlob.ref.cbData = encryptedText.length;
-        encryptedTextBlob.ref.pbData = pEncryptedText;
-
-        // Specify size of the struct explicitly.
-        final plainTextBlob =
-            alloc.allocate<CRYPT_INTEGER_BLOB>(sizeOf<CRYPT_INTEGER_BLOB>());
-        final Win32Result(value: isUnprotected, error: unprotectError) =
-            CryptUnprotectData(
-          encryptedTextBlob,
-          null,
-          null,
-          null,
-          0,
-          plainTextBlob,
-        );
-        if (!isUnprotected) {
-          throw WindowsException(
-            unprotectError.toHRESULT(),
-            message: 'Failure on CryptUnprotectData()',
-          );
-        }
-
-        if (plainTextBlob.ref.pbData.address == NULL) {
-          throw WindowsException(
-            ERROR_OUTOFMEMORY.toHRESULT(),
-            message: 'Failure on CryptUnprotectData()',
-          );
-        }
-
-        try {
-          return utf8.decoder.convert(
-            plainTextBlob.ref.pbData.asTypedList(plainTextBlob.ref.cbData),
-          );
-        } finally {
-          if (plainTextBlob.ref.pbData.address != NULL) {
-            final Win32Result(value: localFreeResult, error: localFreeError) =
-                LocalFree(HLOCAL(plainTextBlob.ref.pbData.cast()));
-            if (!localFreeResult.isNull) {
-              debugPrint(
-                'load: Failed to LocalFree with: '
-                '${localFreeError.toHRESULT().toHexString()}',
-              );
-            }
-          }
-        }
-      });
-    } on FormatException catch (e) {
-      // A file content should be malformed.
-      debugPrint(
-        'Failed to decrypt data: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
-      rethrow;
-    } on WindowsException catch (e) {
-      // A file content should be malformed.
-      debugPrint(
-        'Failed to decrypt data: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
-      rethrow;
-    }
-
-    final dynamic decoded;
-    try {
-      decoded = jsonDecode(plainText);
-    } on FormatException catch (e) {
-      // A file content should be malformed.
-      debugPrint(
-        'Failed to parse JSON: $e Delete corrupt file: ${file.path}',
-      );
-      await file.delete();
-      rethrow;
+      decoded = jsonDecode(utf8.decode(_unprotect(encryptedText)));
+    } on Object {
+      // The error can quote decrypted text, so report only the fixed error.
+      throw _unreadable;
     }
 
     if (decoded is! Map) {
-      debugPrint(
-        'Failed to parse JSON: Not an object. Delete corrupt file: '
-        '${file.path}',
-      );
-      await file.delete();
-      throw const FormatException('JSON is not an object.');
+      throw _unreadable;
     }
 
-    return {
-      for (final e
-          in decoded.entries.where((x) => x.key is String && x.value is String))
-        e.key as String: e.value as String,
-    };
+    final map = <String, String>{};
+    for (final MapEntry(:key, :value) in decoded.entries) {
+      if (key is! String || value is! String) {
+        throw _unreadable;
+      }
+      map[key] = value;
+    }
+    return map;
   }
 
   @override
@@ -409,11 +371,82 @@ class DpapiJsonFileMapStorage extends MapStorage {
     Map<String, String> data,
     Map<String, String> options,
   ) async {
-    final file = File(await _getJsonFilePath());
-    final json = jsonEncode(data);
-    final plainText = utf8.encode(json);
+    final committedPath = await _getJsonFilePath();
+    final staged = File('$committedPath$stagedJsonFileSuffix');
+    try {
+      final encryptedText = _protect(utf8.encode(jsonEncode(data)));
+      await staged.parent.create(recursive: true);
+      if (staged.existsSync()) {
+        await staged.delete();
+      }
+      await staged.writeAsBytes(encryptedText, flush: true);
+      await _beforePublish?.call();
+      await staged.rename(committedPath);
+    } on Object {
+      try {
+        if (staged.existsSync()) {
+          await staged.delete();
+        }
+      } on Object {
+        // A later save discards the staged file.
+      }
+      throw _unsaved;
+    }
+    await _afterPublish?.call();
+  }
 
-    await using<FutureOr<void>>((alloc) async {
+  @override
+  FutureOr<void> clear(Map<String, String> options) async {
+    final file = File(await _getJsonFilePath());
+    if (file.existsSync()) {
+      try {
+        await file.delete();
+      } on FileSystemException catch (e) {
+        // Another process has been deleted a file or parent directory
+        // since previous File.exists() call.
+        // We can ignore it.
+        debugPrint(
+          'Deleting file has been deleted by another process. $e',
+        );
+      }
+    }
+  }
+}
+
+/// Decrypts [encryptedText] with DPAPI and returns a copy of the plain text.
+Uint8List _unprotect(Uint8List encryptedText) => using((alloc) {
+      final pEncryptedText = alloc<Uint8>(encryptedText.length);
+      pEncryptedText.asTypedList(encryptedText.length).setAll(0, encryptedText);
+
+      // Specify size of the struct explicitly.
+      final encryptedTextBlob =
+          alloc.allocate<CRYPT_INTEGER_BLOB>(sizeOf<CRYPT_INTEGER_BLOB>());
+      encryptedTextBlob.ref.cbData = encryptedText.length;
+      encryptedTextBlob.ref.pbData = pEncryptedText;
+
+      // Specify size of the struct explicitly.
+      final plainTextBlob =
+          alloc.allocate<CRYPT_INTEGER_BLOB>(sizeOf<CRYPT_INTEGER_BLOB>());
+      final Win32Result(value: isUnprotected, error: unprotectError) =
+          CryptUnprotectData(
+        encryptedTextBlob,
+        null,
+        null,
+        null,
+        0,
+        plainTextBlob,
+      );
+      if (!isUnprotected) {
+        throw WindowsException(
+          unprotectError.toHRESULT(),
+          message: 'Failure on CryptUnprotectData()',
+        );
+      }
+      return _takeBlob(plainTextBlob.ref, 'load');
+    });
+
+/// Encrypts [plainText] with DPAPI and returns a copy of the cipher text.
+Uint8List _protect(Uint8List plainText) => using((alloc) {
       final pPlainText = alloc<Uint8>(plainText.length);
       pPlainText.asTypedList(plainText.length).setAll(0, plainText);
 
@@ -441,63 +474,27 @@ class DpapiJsonFileMapStorage extends MapStorage {
           message: 'Failure on CryptProtectData()',
         );
       }
-
-      if (encryptedTextBlob.ref.pbData.address == NULL) {
-        throw WindowsException(
-          ERROR_OUTOFMEMORY.toHRESULT(),
-          message: 'Failure on CryptProtectData()',
-        );
-      }
-
-      try {
-        final encryptedText = encryptedTextBlob.ref.pbData
-            .asTypedList(encryptedTextBlob.ref.cbData);
-
-        // Loop to handle race condition.
-        while (true) {
-          try {
-            await (await file.create(recursive: true))
-                .writeAsBytes(encryptedText, flush: true);
-            // If success, finish loop.
-            break;
-          } on FileSystemException catch (e) {
-            // Another process has been deleted a file or parent directory
-            // since previous File.create() call.
-            // We will retry writing.
-            debugPrint(
-              'Reading file has been deleted by another process. $e',
-            );
-          }
-        }
-      } finally {
-        if (encryptedTextBlob.ref.pbData.address != NULL) {
-          final Win32Result(value: localFreeResult, error: localFreeError) =
-              LocalFree(HLOCAL(encryptedTextBlob.ref.pbData.cast()));
-          if (!localFreeResult.isNull) {
-            debugPrint(
-              'save: Failed to LocalFree with: '
-              '${localFreeError.toHRESULT().toHexString()}',
-            );
-          }
-        }
-      }
+      return _takeBlob(encryptedTextBlob.ref, 'save');
     });
-  }
 
-  @override
-  FutureOr<void> clear(Map<String, String> options) async {
-    final file = File(await _getJsonFilePath());
-    if (file.existsSync()) {
-      try {
-        await file.delete();
-      } on FileSystemException catch (e) {
-        // Another process has been deleted a file or parent directory
-        // since previous File.exists() call.
-        // We can ignore it.
-        debugPrint(
-          'Deleting file has been deleted by another process. $e',
-        );
-      }
+/// Copies the bytes of a DPAPI output [blob] and frees its buffer.
+Uint8List _takeBlob(CRYPT_INTEGER_BLOB blob, String operation) {
+  if (blob.pbData.address == NULL) {
+    throw WindowsException(
+      ERROR_OUTOFMEMORY.toHRESULT(),
+      message: 'Failure on DPAPI',
+    );
+  }
+  try {
+    return Uint8List.fromList(blob.pbData.asTypedList(blob.cbData));
+  } finally {
+    final Win32Result(value: localFreeResult, error: localFreeError) =
+        LocalFree(HLOCAL(blob.pbData.cast()));
+    if (!localFreeResult.isNull) {
+      debugPrint(
+        '$operation: Failed to LocalFree with: '
+        '${localFreeError.toHRESULT().toHexString()}',
+      );
     }
   }
 }

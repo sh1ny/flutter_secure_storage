@@ -1293,7 +1293,7 @@ void main() {
     }
 
     test(
-      'load - throws WindowsException for corrupted (non-DPAPI) file content',
+      'load - fails and keeps a corrupted (non-DPAPI) file',
       () => withFfi(() async {
         final file = await storageFile();
         try {
@@ -1307,10 +1307,10 @@ void main() {
           final storage = DpapiJsonFileMapStorage();
           await expectLater(
             storage.load({}),
-            throwsA(isA<WindowsException>()),
+            throwsA(isA<PlatformException>()),
           );
-          // load() deletes the corrupt file on WindowsException.
-          expect(file.existsSync(), isFalse);
+          // load() keeps the committed file (Kaname patch).
+          expect(file.existsSync(), isTrue);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1318,7 +1318,7 @@ void main() {
     );
 
     test(
-      'load - throws FormatException for DPAPI-encrypted invalid UTF-8 bytes',
+      'load - fails and keeps DPAPI-encrypted invalid UTF-8 bytes',
       () => withFfi(() async {
         final file = await storageFile();
         try {
@@ -1331,9 +1331,12 @@ void main() {
           );
 
           final storage = DpapiJsonFileMapStorage();
-          await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on FormatException.
-          expect(file.existsSync(), isFalse);
+          await expectLater(
+            storage.load({}),
+            throwsA(isA<PlatformException>()),
+          );
+          // load() keeps the committed file (Kaname patch).
+          expect(file.existsSync(), isTrue);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1341,7 +1344,7 @@ void main() {
     );
 
     test(
-      'load - throws FormatException for DPAPI-encrypted invalid JSON',
+      'load - fails and keeps DPAPI-encrypted invalid JSON',
       () => withFfi(() async {
         final file = await storageFile();
         try {
@@ -1352,9 +1355,12 @@ void main() {
           );
 
           final storage = DpapiJsonFileMapStorage();
-          await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on FormatException.
-          expect(file.existsSync(), isFalse);
+          await expectLater(
+            storage.load({}),
+            throwsA(isA<PlatformException>()),
+          );
+          // load() keeps the committed file (Kaname patch).
+          expect(file.existsSync(), isTrue);
         } finally {
           if (file.existsSync()) await file.delete();
         }
@@ -1362,7 +1368,7 @@ void main() {
     );
 
     test(
-      'load - throws FormatException when JSON root is not a Map',
+      'load - fails and keeps a JSON root that is not a Map',
       () => withFfi(() async {
         final file = await storageFile();
         try {
@@ -1374,9 +1380,12 @@ void main() {
           );
 
           final storage = DpapiJsonFileMapStorage();
-          await expectLater(storage.load({}), throwsFormatException);
-          // load() deletes the corrupt file on the non-Map check.
-          expect(file.existsSync(), isFalse);
+          await expectLater(
+            storage.load({}),
+            throwsA(isA<PlatformException>()),
+          );
+          // load() keeps the committed file (Kaname patch).
+          expect(file.existsSync(), isTrue);
         } finally {
           if (file.existsSync()) await file.delete();
         }
