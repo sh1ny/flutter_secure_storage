@@ -267,7 +267,8 @@ const String stagedJsonFileSuffix = '.staged';
 // paths below differ from upstream 4.2.2. Load treats only a missing file as
 // empty and never deletes or overwrites the committed file. Save stages the
 // ciphertext in a flushed sibling and replaces the committed file with one
-// rename. Errors carry fixed messages so no stored value reaches a log.
+// rename, retried a few times while another handle briefly blocks it. Errors
+// carry fixed messages so no stored value reaches a log.
 
 /// The fixed error for a committed file that cannot be read or decoded.
 final _unreadable = PlatformException(
@@ -281,6 +282,20 @@ final _unsaved = PlatformException(
   message: 'The secure storage file could not be saved.',
 );
 
+/// How many times a save tries to publish the staged file.
+const _publishAttempts = 5;
+
+/// The pause between two publish attempts.
+const _publishRetryDelay = Duration(milliseconds: 100);
+
+/// Windows errors a short-lived handle on either file causes: a scanner, an
+/// indexer or another reader that opened it without delete sharing.
+const _transientPublishErrors = {
+  5, // ERROR_ACCESS_DENIED
+  32, // ERROR_SHARING_VIOLATION
+  33, // ERROR_LOCK_VIOLATION
+};
+
 /// A `MapStorage` implementation that uses DPAPI (Data Protection API) for
 /// encryption and stores data in a JSON file on disk.
 ///
@@ -291,26 +306,31 @@ class DpapiJsonFileMapStorage extends MapStorage {
   DpapiJsonFileMapStorage()
       : _directory = null,
         _beforePublish = null,
-        _afterPublish = null;
+        _afterPublish = null,
+        _beforeRetry = null;
 
   /// Creates a storage in [directory] for tests.
   ///
   /// [beforePublish] runs after the staged file is flushed and closed, just
   /// before it replaces the committed file. [afterPublish] runs just after
-  /// the replacement. Everything else is the code the default constructor
-  /// uses.
+  /// the replacement. [beforeRetry], when given, replaces the pause before
+  /// publish attempt `attempt` (2 to 5) after a transient failure.
+  /// Everything else is the code the default constructor uses.
   @visibleForTesting
   DpapiJsonFileMapStorage.forTesting({
     required String directory,
     FutureOr<void> Function()? beforePublish,
     FutureOr<void> Function()? afterPublish,
+    FutureOr<void> Function(int attempt)? beforeRetry,
   })  : _directory = directory,
         _beforePublish = beforePublish,
-        _afterPublish = afterPublish;
+        _afterPublish = afterPublish,
+        _beforeRetry = beforeRetry;
 
   final String? _directory;
   final FutureOr<void> Function()? _beforePublish;
   final FutureOr<void> Function()? _afterPublish;
+  final FutureOr<void> Function(int attempt)? _beforeRetry;
 
   /// Retrieves the canonical path to the encrypted JSON file used for storage.
   ///
@@ -381,7 +401,7 @@ class DpapiJsonFileMapStorage extends MapStorage {
       }
       await staged.writeAsBytes(encryptedText, flush: true);
       await _beforePublish?.call();
-      await staged.rename(committedPath);
+      await _publish(staged, committedPath);
     } on Object {
       try {
         if (staged.existsSync()) {
@@ -393,6 +413,29 @@ class DpapiJsonFileMapStorage extends MapStorage {
       throw _unsaved;
     }
     await _afterPublish?.call();
+  }
+
+  /// Renames [staged] over [committedPath], retrying a transient failure a
+  /// bounded number of times. The last failure propagates.
+  Future<void> _publish(File staged, String committedPath) async {
+    for (var attempt = 1;; attempt++) {
+      try {
+        await staged.rename(committedPath);
+        return;
+      } on FileSystemException catch (e) {
+        final transient =
+            _transientPublishErrors.contains(e.osError?.errorCode);
+        if (!transient || attempt == _publishAttempts) {
+          rethrow;
+        }
+      }
+      final beforeRetry = _beforeRetry;
+      if (beforeRetry != null) {
+        await beforeRetry(attempt + 1);
+      } else {
+        await Future<void>.delayed(_publishRetryDelay);
+      }
+    }
   }
 
   @override
