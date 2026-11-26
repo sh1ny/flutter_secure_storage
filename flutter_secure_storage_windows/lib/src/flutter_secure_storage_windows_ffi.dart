@@ -286,14 +286,13 @@ final _unsaved = PlatformException(
 const _publishAttempts = 5;
 
 /// The pause between two publish attempts.
-const _publishRetryDelay = Duration(milliseconds: 100);
+const _publishRetryDelay = Duration(milliseconds: 50);
 
 /// Windows errors a short-lived handle on either file causes: a scanner, an
 /// indexer or another reader that opened it without delete sharing.
 const _transientPublishErrors = {
   5, // ERROR_ACCESS_DENIED
   32, // ERROR_SHARING_VIOLATION
-  33, // ERROR_LOCK_VIOLATION
 };
 
 /// A `MapStorage` implementation that uses DPAPI (Data Protection API) for
